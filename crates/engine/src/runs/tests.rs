@@ -193,6 +193,44 @@ fn an_unknown_function_and_an_unknown_element_are_diagnostics_not_command_errors
     assert_eq!(report["panel"][0]["by"], "set");
 }
 
+/// Issue #187: a run at an `extern` function is refused with `LC8113` before anything runs, not a fault of the runtime
+/// (`LC8004`). By hand from cli.md 6.6: in the file of the function, at its declaration, which starts at `extern` on line 4
+/// (spec 14, `extern_decl`). Its signature reads, so its arguments are judged against it (cli.md 6.1, step 2): an unknown
+/// one adds `LC8102`, and an input that holds an opaque type `LC8107` (cli.md 6.3). The codes are compared as a set: the
+/// order follows the places, and the place of a problem of an argument is that of the other refusing branch.
+#[test]
+fn a_run_at_an_extern_function_is_refused() {
+    let memory = project();
+    memory.put(
+        "/p/write.lcf",
+        "labcraft 1\n\n/// Sends a command.\nextern rust(crate: \"labcraft-visa\", function: \"write\")\nfn write(timeout: duration = 2 s, err: error = none) -> (err: error)\n",
+    );
+    memory.put(
+        "/p/send.lcf",
+        "labcraft 1\n\n/// Sends a command on a session.\nextern rust(crate: \"labcraft-visa\", function: \"send\")\nfn send(session: Session, err: error = none) -> (session: Session, err: error)\n",
+    );
+    memory.put("/p/Session.lct", "labcraft 1\n\n/// A handle.\ntype Session = opaque\n");
+    let mut session = session(&memory);
+    for (function, args, expected) in [
+        ("write", json!({}), vec!["LC8113"]),
+        ("write", json!({ "nope": 1 }), vec!["LC8102", "LC8113"]),
+        ("send", json!({}), vec!["LC8107", "LC8113"]),
+    ] {
+        let report = ok(&mut session, "run.start", json!({ "function": function, "args": args, "trace": "none" }));
+        let mut found = codes(&report);
+        found.sort_unstable();
+        assert_eq!(found, expected, "{report}");
+        let diagnostics = report["check"]["diagnostics"].as_array().unwrap();
+        let refusal = diagnostics.iter().find(|diagnostic| diagnostic["code"] == "LC8113").unwrap();
+        assert_eq!((&refusal["file"], &refusal["span"]["start"]["line"]), (&json!(format!("{function}.lcf")), &json!(4)), "{report}");
+        assert_eq!(report["outputs"], json!([]));
+    }
+    // The nearest names of an unknown function are those a run can start at: `write`, one letter away, is not offered.
+    let report = ok(&mut session, "run.start", json!({ "function": "writ", "trace": "none" }));
+    assert_eq!(codes(&report), ["LC8101"]);
+    assert!(!report["check"]["diagnostics"][0].to_string().contains("`write`"), "{report}");
+}
+
 #[test]
 fn what_the_command_line_calls_wrong_usage_is_a_command_error() {
     let memory = project();
