@@ -754,6 +754,23 @@ impl Judge for SessionJudge<'_> {
             .map(|found| found.shown.clone())
     }
 
+    fn imports_library(&self, file: &str, name: &str) -> bool {
+        // A library is a folder, as the system names it: where names are compared without their case, `TOOLS/f.lcf`,
+        // which does not exist yet, is of the library `tools`. A folder that does not exist holds no file.
+        let root = &self.session.root;
+        let Some(Ok(real)) = root.join(file).parent().map(|folder| self.session.ws.canonicalize(folder)) else { return false };
+        let Ok(within) = real.strip_prefix(root) else { return false };
+        let library = within.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let Some((checked, names)) = self.checked() else { return false };
+        let name = labcraft_types::normalize(name);
+        checked
+            .files
+            .iter()
+            .filter(|found| found.shown.rsplit_once('/').map_or("", |(folder, _)| folder) == library)
+            .flat_map(|found| &found.file.uses)
+            .any(|used| names.resolve(used.path.first) == name)
+    }
+
     fn errors(&self, file: &str, text: &str) -> Vec<Diagnostic> {
         let session = self.session;
         let mut files = self.memory.clone();
@@ -1072,7 +1089,8 @@ struct Other {
 }
 
 /// `function.create` (commands.md 6.7): a new `.lcf` holding `fn name() -> () {}`, named after its file (R-22), one
-/// step of history. An existing file is `path.exists`.
+/// step of history. An existing file is `path.exists`; a name of a library that a file of its library imports is
+/// `name.taken` (R-1).
 pub(crate) fn create_function(session: &mut Session, author: &Author, command: &Command, params: &Params) -> Result<Value, CommandError> {
     judge_revisions(session, params)?;
     let (path, shown, exists) = paths::in_project(&*session.ws, &session.root, params.text("path")?, "path", Wanted::File)?;
@@ -1085,6 +1103,16 @@ pub(crate) fn create_function(session: &mut Session, author: &Author, command: &
     crate::files::refuse_case_twin(session, &path, &shown, "path", None)?;
     let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let text = labcraft_edit::new_function(&name, params.str("doc"), &session.config.limits).map_err(command_error)?;
+    let root = session.root.clone();
+    session.checked(&root)?;
+    let imported = {
+        let kept = session.kept_root().ok_or_else(|| CommandError::internal("the check of the root is not kept"))?;
+        let memory = BTreeMap::new();
+        SessionJudge { session, kept: &kept.checked, memory: &memory, typed: Default::default() }.imports_library(&shown, &name)
+    };
+    if imported {
+        return Err(command_error(labcraft_edit::imported_name(&name, "path")));
+    }
     if text.len() as u64 > session.config.limits.max_file_size {
         return Err(CommandError::of("file.too_large", "doc", "the new function would be over the limit of `--max-file-size`"));
     }

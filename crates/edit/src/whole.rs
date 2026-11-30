@@ -69,6 +69,9 @@ fn rename(files: &Files, path: &str, new: &str, kind: Renamed, judge: &dyn Judge
     if old_text == new {
         return Ok(edited);
     }
+    if kind == Renamed::Function && judge.imports_library(path, new) {
+        return Err(crate::imported_name(new, "name"));
+    }
     // A function that calls itself, a type that holds itself in an array.
     own.uses(&old_text, new, kind, path, judge)?;
     edited.texts.insert(path.to_owned(), own.render(limits)?);
