@@ -6,7 +6,7 @@ use deep::{DEEP, deep_array_type, deep_loop, in_body, nested};
 use labcraft_format::{Read, STACK_SIZE, read};
 use labcraft_graph::{
     Arg, Constant, Decl, File, Function, Gather, LayoutKind, Numeral, NumeralKind, Operand, OrderRef, Pattern, Rhs, Statement, StatementKind, Target,
-    TypeExpr, UnitOp, UnitTerm,
+    Terminal, TypeExpr, UnitOp, UnitTerm,
 };
 use labcraft_types::{Code, Interner, Limits, Position, Span};
 
@@ -1126,6 +1126,36 @@ fn every_item_of_the_sections_reads() {
 }
 
 #[test]
+fn a_wire_entry_can_end_at_a_place() {
+    // `terminal_ref` of spec 14: an element of an array by its number, a value of a variadic parameter by its place in it
+    // (spec 11); a place is a number, so `1_0` is 10 and `007` is 7 (spec 5.2).
+    let reading = Reading::of(
+        "labcraft 1\nfn f() -> () {}\nlayout {\nwire z -> k.1 via (20, 20)\nwire x -> t.parts.2\nwire x -> #m.errs.1_0\nwire x -> k.007\n}\n",
+    );
+    let layout = reading.file().layout.as_ref().unwrap();
+    let ends: Vec<(String, String)> = layout
+        .items
+        .iter()
+        .map(|item| {
+            let LayoutKind::Wire { to, .. } = &item.kind else { panic!() };
+            let terminal = match to.terminal.unwrap() {
+                Terminal::Name(name) => reading.text(name).to_owned(),
+                Terminal::Place(place) => format!("place {place}"),
+                Terminal::Value { param, place } => format!("{} place {place}", reading.text(param)),
+            };
+            (reading.text(to.node.name).to_owned(), terminal)
+        })
+        .collect();
+    let expected = [("k", "place 1"), ("t", "parts place 2"), ("m", "errs place 10"), ("k", "place 7")];
+    assert_eq!(ends, expected.map(|(node, terminal)| (node.to_owned(), terminal.to_owned())));
+    let LayoutKind::Wire { to, via, .. } = &layout.items[0].kind else { panic!() };
+    assert!(!to.node.is_label);
+    assert_eq!(via.len(), 1);
+    let LayoutKind::Wire { to, .. } = &layout.items[2].kind else { panic!() };
+    assert!(to.node.is_label);
+}
+
+#[test]
 fn a_bad_item_of_a_section_is_a_syntax_error() {
     for section in [
         "panel {\na: b\n}",
@@ -1140,6 +1170,16 @@ fn a_bad_item_of_a_section_is_a_syntax_error() {
         "layout {\nnode a view compact at (1, 2)\n}",
         "layout {\nwire a\n}",
         "layout {\nwire a -> b via\n}",
+        // A place is an INT after the node or after one name (spec 14): no third level, no other number.
+        "layout {\nwire a -> b.c.d\n}",
+        "layout {\nwire a -> b.c.\n}",
+        "layout {\nwire a -> b.1.2\n}",
+        "layout {\nwire a -> b.c.1.2\n}",
+        "layout {\nwire a -> b.c.1.d\n}",
+        "layout {\nwire a -> b.-1\n}",
+        "layout {\nwire a -> b.0x1\n}",
+        "layout {\nwire a -> b.1e3\n}",
+        "layout {\nwire a -> b.\n}",
         "layout {\nx\n}",
         "icon {\n}",
         "icon x {\n}",
