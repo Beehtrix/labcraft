@@ -862,8 +862,9 @@ pub(crate) fn prepare(session: &Session, given: &Given, id: &str) -> Result<Read
 /// Why an input whose type holds an opaque type or a function reference has no argument (`LC8107`).
 const OPAQUE: &str = "its type holds an opaque type or a function reference, which an argument cannot give: a function that takes one is called by another function, which the run starts";
 
-/// The arguments judged against the signature that `check` found, for a run that is not lowered: no span, since the
-/// signature is not lowered either.
+/// The arguments judged against the signature that `check` found, for a run that is not lowered: each problem at the
+/// name of its input in the declaration (cli.md 6.1), or at the first input for an unknown name, as when the run is
+/// lowered.
 fn judge_signature(
     checked: &Checked,
     names: &Interner,
@@ -874,16 +875,25 @@ fn judge_signature(
     max_nesting: u32,
 ) -> Vec<Json> {
     let mut problems = Vec::new();
-    let Some(library) = checked.files.get(start).and_then(|file| checked.libraries.get(file.library as usize)) else { return problems };
+    let Some(file) = checked.files.get(start) else { return problems };
+    let Some(library) = checked.libraries.get(file.library as usize) else { return problems };
     let Some(declared) = function.rsplit('.').next().and_then(|name| names.find(name)).and_then(|name| library.functions.get(&name)) else {
         return problems;
     };
+    // The declaration holds the same parameter ids the lowered path uses as `port.origin` (cli.md 6.1).
+    let params = match &file.file.decl {
+        Decl::Function(function) => function.signature.params.as_slice(),
+        Decl::Extern(function) => function.signature.params.as_slice(),
+        Decl::Type(_) => &[][..],
+    };
+    let span_of = |id| file.source_map.span(id);
+    let signature = params.first().and_then(|param| span_of(param.id));
     let definitions = definitions_of(checked);
     let converter = Converter { types: Types { table: &checked.types, definitions: &definitions, names, viewer: library.id }, max_nesting };
     let inputs: Vec<&str> = declared.params.iter().map(|param| names.resolve(param.name)).collect();
-    let at = |arg: Option<&Arg>| match arg.and_then(|arg| arg.at.as_ref()) {
+    let at = |arg: Option<&Arg>, fallback: Option<Span>| match arg.and_then(|arg| arg.at.as_ref()) {
         Some((file, span)) => (file.clone(), Some(*span)),
-        None => (file_shown.to_owned(), None),
+        None => (file_shown.to_owned(), fallback),
     };
     let known: std::collections::HashSet<&str> = inputs.iter().copied().collect();
     for arg in &arguments.list {
@@ -891,11 +901,11 @@ fn judge_signature(
         if !known.contains(key) && arguments.say_unknown() {
             let near = labcraft_runtime::simulation::nearest(key, &inputs).map(|near| format!("did you mean `{near}`?"));
             let message = format!("`{key}` names no input of `{function}`{}", did_you_mean(key, &inputs));
-            let (file, span) = at(Some(arg));
+            let (file, span) = at(Some(arg), signature);
             problems.push(diagnostic("LC8102", &message, &file, span, near));
         }
     }
-    for (param, name) in declared.params.iter().zip(&inputs) {
+    for (index, (param, name)) in declared.params.iter().zip(&inputs).enumerate() {
         let arg = arguments.get(name);
         let problem = if converter.holds_opaque(param.ty) {
             Some(Problem { code: "LC8107", message: OPAQUE.to_owned() })
@@ -909,7 +919,8 @@ fn judge_signature(
             }
         };
         if let Some(Problem { code, message }) = problem {
-            let (file, span) = at(arg);
+            let fallback = params.get(index).and_then(|param| span_of(param.id));
+            let (file, span) = at(arg, fallback);
             problems.push(diagnostic(code, &format!("the input `{name}`: {message}"), &file, span, None));
         }
     }
