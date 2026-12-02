@@ -196,8 +196,9 @@ fn an_unknown_function_and_an_unknown_element_are_diagnostics_not_command_errors
 /// Issue #187: a run at an `extern` function is refused with `LC8113` before anything runs, not a fault of the runtime
 /// (`LC8004`). By hand from cli.md 6.6: in the file of the function, at its declaration, which starts at `extern` on line 4
 /// (spec 14, `extern_decl`). Its signature reads, so its arguments are judged against it (cli.md 6.1, step 2): an unknown
-/// one adds `LC8102`, and an input that holds an opaque type `LC8107` (cli.md 6.3). The codes are compared as a set: the
-/// order follows the places, and the place of a problem of an argument is that of the other refusing branch.
+/// one adds `LC8102` at the first input (`timeout` at 5:10), and an input that holds an opaque type `LC8107` at that
+/// input (`session` at 5:9). Order follows the places (cli.md 4.2): `LC8113` on line 4 before the argument problems on
+/// line 5 (issue #453).
 #[test]
 fn a_run_at_an_extern_function_is_refused() {
     let memory = project();
@@ -213,22 +214,57 @@ fn a_run_at_an_extern_function_is_refused() {
     let mut session = session(&memory);
     for (function, args, expected) in [
         ("write", json!({}), vec!["LC8113"]),
-        ("write", json!({ "nope": 1 }), vec!["LC8102", "LC8113"]),
-        ("send", json!({}), vec!["LC8107", "LC8113"]),
+        ("write", json!({ "nope": 1 }), vec!["LC8113", "LC8102"]),
+        ("send", json!({}), vec!["LC8113", "LC8107"]),
     ] {
         let report = ok(&mut session, "run.start", json!({ "function": function, "args": args, "trace": "none" }));
-        let mut found = codes(&report);
-        found.sort_unstable();
-        assert_eq!(found, expected, "{report}");
+        assert_eq!(codes(&report), expected, "{report}");
         let diagnostics = report["check"]["diagnostics"].as_array().unwrap();
         let refusal = diagnostics.iter().find(|diagnostic| diagnostic["code"] == "LC8113").unwrap();
         assert_eq!((&refusal["file"], &refusal["span"]["start"]["line"]), (&json!(format!("{function}.lcf")), &json!(4)), "{report}");
         assert_eq!(report["outputs"], json!([]));
     }
+    // An unknown argument is at the first input, not at the `extern` declaration that `LC8113` keeps (issue #453).
+    let report = ok(&mut session, "run.start", json!({ "function": "write", "args": { "nope": 1 }, "trace": "none" }));
+    let unknown = &report["check"]["diagnostics"][1];
+    assert_eq!(unknown["code"], "LC8102");
+    assert_eq!((&unknown["file"], &unknown["span"]["start"]), (&json!("write.lcf"), &json!({ "line": 5, "column": 10 })), "{report}");
+    let report = ok(&mut session, "run.start", json!({ "function": "send", "args": { "session": 1 }, "trace": "none" }));
+    assert_eq!(codes(&report), ["LC8113", "LC8107"]);
+    let opaque = &report["check"]["diagnostics"][1];
+    assert_eq!((&opaque["file"], &opaque["span"]["start"]), (&json!("send.lcf"), &json!({ "line": 5, "column": 9 })), "{report}");
     // The nearest names of an unknown function are those a run can start at: `write`, one letter away, is not offered.
     let report = ok(&mut session, "run.start", json!({ "function": "writ", "trace": "none" }));
     assert_eq!(codes(&report), ["LC8101"]);
     assert!(!report["check"]["diagnostics"][0].to_string().contains("`write`"), "{report}");
+}
+
+/// Issue #453: when `check` refuses the run, the arguments are still judged against the signature, each at its name
+/// (cli.md 6.1). By hand from the file `fn f(x: f64, y: f64) -> (z: f64) {` on line 3: `x` at 3:6, `y` at 3:14, `z` at
+/// 3:26 (`LC4002`). With `{"x": "abc", "nope": 1}`, `LC8102` and `LC8104` share 3:6 (same place, by code) and `LC8103`
+/// is at 3:14. `CheckPart::of_report` lists the diagnostics of `check` before those of the run, so `LC4002` comes first
+/// even though 4.2 would put 3:6 before 3:26 if the two lists were sorted together.
+#[test]
+fn a_refused_run_still_locates_its_argument_problems() {
+    let memory = project();
+    memory.put("/p/f.lcf", "labcraft 1\n\nfn f(x: f64, y: f64) -> (z: f64) {\n}\n");
+    let mut session = session(&memory);
+    let report = ok(&mut session, "run.start", json!({ "function": "f", "args": { "x": "abc", "nope": 1 }, "trace": "none" }));
+    assert_eq!(codes(&report), ["LC4002", "LC8102", "LC8104", "LC8103"], "{report}");
+    let diagnostics = report["check"]["diagnostics"].as_array().unwrap();
+    let at = |index: usize| (&diagnostics[index]["file"], &diagnostics[index]["span"]["start"]);
+    assert_eq!(at(0), (&json!("f.lcf"), &json!({ "line": 3, "column": 26 })), "LC4002 at `z`: {report}");
+    assert_eq!(at(1), (&json!("f.lcf"), &json!({ "line": 3, "column": 6 })), "LC8102 at the first input: {report}");
+    assert_eq!(at(2), (&json!("f.lcf"), &json!({ "line": 3, "column": 6 })), "LC8104 at `x`: {report}");
+    assert_eq!(at(3), (&json!("f.lcf"), &json!({ "line": 3, "column": 14 })), "LC8103 at `y`: {report}");
+    // A value that does not read for its type alone, still at the name of the input.
+    let report = ok(&mut session, "run.start", json!({ "function": "f", "args": { "x": "abc", "y": 1.0 }, "trace": "none" }));
+    assert_eq!(codes(&report), ["LC4002", "LC8104"], "{report}");
+    assert_eq!(
+        (&report["check"]["diagnostics"][1]["file"], &report["check"]["diagnostics"][1]["span"]["start"]),
+        (&json!("f.lcf"), &json!({ "line": 3, "column": 6 })),
+        "{report}"
+    );
 }
 
 #[test]
