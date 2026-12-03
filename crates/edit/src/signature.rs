@@ -117,6 +117,11 @@ pub(crate) fn set_doc(edit: &mut Edit, doc: &str) -> Result<(), EditError> {
     Ok(())
 }
 
+/// Whether a type is `string`: its default is a quoted literal (spec 2, 14.1).
+fn is_string(edit: &Edit, ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named(named) if named.path.rest.is_empty() && named.args.is_empty() && named.unit.is_none() && edit.text(named.path.first) == "string")
+}
+
 /// Whether a type is `error`: the last terminal of a side, by convention, before which a new one goes.
 fn is_error(edit: &Edit, ty: &TypeExpr) -> bool {
     matches!(ty, TypeExpr::Named(named) if named.path.rest.is_empty() && named.args.is_empty() && named.unit.is_none() && edit.text(named.path.first) == "error")
@@ -266,6 +271,22 @@ fn default_of(edit: &mut Edit, judge: &dyn Judge, text: &str, input: Option<&str
             Ok(constant.clone())
         }
     }
+}
+
+/// The error of a default that does not read, when the input takes a `string`: it says that a string goes between quotes,
+/// with the text quoted as the suggestion, since a person who draws and does not write the file has no reason to guess it
+/// (spec 2, 4). The suggestion is a literal that reads: `"` and `\` are escaped as spec 14.1 writes them. A text that
+/// already opens with a quote keeps the message of the parser, which names the fault inside it.
+fn quoted_default(error: EditError, text: &str, string_input: bool) -> EditError {
+    if !string_input || text.trim_start().starts_with('"') {
+        return error;
+    }
+    let shown = cut(text);
+    let escaped = shown.replace('\\', "\\\\").replace('"', "\\\"");
+    EditError::invalid(
+        "default",
+        format!("`{shown}` is not a constant of type `string`: the default of a `string` is written between quotes, `\"{escaped}\"`"),
+    )
 }
 
 /// The input or the output that `terminal` names, by its place on its side, or `edit.unknown`.
@@ -696,7 +717,11 @@ pub(crate) fn set_default(
         return Err(EditError::invalid("terminal", "an output has no default value: only an input has one (spec 4)"));
     }
     let at = find(edit, terminal)?;
-    let default = default.map(|text| default_of(edit, judge, text, None, edited)).transpose()?;
+    let string_input = edit.body_function()?.signature.params.get(at).is_some_and(|param| is_string(edit, &param.ty));
+    let default = match default {
+        Some(text) => Some(default_of(edit, judge, text, None, edited).map_err(|error| quoted_default(error, text, string_input))?),
+        None => None,
+    };
     if let Some(param) = edit.body_function_mut()?.signature.params.get_mut(at) {
         if param.variadic && default.is_some() {
             return Err(EditError::invalid("terminal", format!("`{}` is variadic: it takes no default value (spec 5.4)", cut(terminal.name()))));
